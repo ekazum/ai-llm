@@ -25,14 +25,18 @@ class LLMEngine:
 
     def __init__(self, model: str, n_gpus: int = 1,
                  max_model_len: int = 16384,
-                 gpu_mem_util: float = 0.9, *, n_numbers: int) -> None:
+                 gpu_mem_util: float = 0.9, *, n_numbers: int,
+                 max_logprobs: int = 20) -> None:
         """Name the weights, the room they are loaded into, and the numbers
-        ``generate`` reads from each answer's logprobs."""
+        ``generate`` reads from each answer's logprobs. ``max_logprobs`` is
+        the most alternatives a call may ask per token (vLLM's own default is
+        20)."""
         self._n_numbers = int(n_numbers)
         self._model = model
         self._n_gpus = int(n_gpus)
         self._max_model_len = int(max_model_len)
         self._gpu_mem_util = float(gpu_mem_util)
+        self._max_logprobs = int(max_logprobs)
         self._llm: Any = None
         self._unload_lock = threading.Lock()
 
@@ -46,6 +50,7 @@ class LLMEngine:
             tensor_parallel_size=self._n_gpus,
             max_model_len=self._max_model_len,
             gpu_memory_utilization=self._gpu_mem_util,
+            max_logprobs=self._max_logprobs,
             # No load/capture progress bars — they are stderr-only and fill
             # the task's .err file (TQDM_DISABLE cannot reach them: vLLM
             # passes an explicit disable argument).
@@ -55,8 +60,19 @@ class LLMEngine:
                     type(self).__name__, self._n_gpus)
 
     def chat(self, prompts: list[str], max_tokens: int,
-             temperature: float = 0.0) -> list[str]:
-        """One reply per prompt, generated together under the chat template."""
+             temperature: float = 0.0, *,
+             chat_template_kwargs: "dict[str, Any] | None" = None,
+             skip_special_tokens: bool = True, top_p: float = 1.0,
+             top_k: int = -1) -> list[str]:
+        """One reply per prompt, generated together under the chat template.
+
+        ``chat_template_kwargs`` reaches the model's chat template (for
+        example ``{"enable_thinking": True}``); ``skip_special_tokens=False``
+        keeps the markers a reasoning model wraps its thinking in, so the
+        caller can cut the reply after them. ``top_p`` and ``top_k`` narrow
+        the sampling when ``temperature`` is above 0 (the defaults leave it
+        unrestricted).
+        """
         # noinspection PyPackageRequirements
         from vllm import SamplingParams
 
@@ -66,14 +82,58 @@ class LLMEngine:
                     len(prompts))
         outputs = self._llm.chat(
             [[{"role": "user", "content": prompt}] for prompt in prompts],
-            SamplingParams(temperature=temperature, max_tokens=max_tokens),
+            SamplingParams(temperature=temperature, max_tokens=max_tokens,
+                           skip_special_tokens=skip_special_tokens,
+                           top_p=top_p, top_k=top_k),
             use_tqdm=False,
+            chat_template_kwargs=chat_template_kwargs,
         )
         if len(outputs) != len(prompts):
             raise RuntimeError(
                 f"{len(outputs)} replies for {len(prompts)} prompts — aborting."
             )
         return [output.outputs[0].text for output in outputs]
+
+    def first_token_logprobs(
+            self, prompts: list[str], top_k: int, *,
+            chat_template_kwargs: "dict[str, Any] | None" = None,
+    ) -> list[list[tuple[str, float]]]:
+        """Per prompt, the ``top_k`` likeliest first tokens of the reply.
+
+        One greedy token under the chat template; each alternative is its
+        decoded text and its logprob, likeliest first. What a caller reads a
+        choice from, such as the letter of a lettered list, without parsing
+        a written reply. ``top_k`` is at most ``max_logprobs``.
+        """
+        # noinspection PyPackageRequirements
+        from vllm import SamplingParams
+
+        if self._llm is None:
+            raise RuntimeError(f"{type(self).__name__}: model not loaded.")
+        if not 1 <= top_k <= self._max_logprobs:
+            raise ValueError(f"top_k {top_k} is outside [1, max_logprobs "
+                             f"{self._max_logprobs}].")
+        logger.info("%s: reading the first token of %d replies...",
+                    type(self).__name__, len(prompts))
+        outputs = self._llm.chat(
+            [[{"role": "user", "content": prompt}] for prompt in prompts],
+            SamplingParams(temperature=0.0, max_tokens=1, logprobs=top_k),
+            use_tqdm=False,
+            chat_template_kwargs=chat_template_kwargs,
+        )
+        if len(outputs) != len(prompts):
+            raise RuntimeError(
+                f"{len(outputs)} replies for {len(prompts)} prompts — aborting."
+            )
+        tokenizer = self._llm.get_tokenizer()
+        result: list[list[tuple[str, float]]] = []
+        for output in outputs:
+            steps = output.outputs[0].logprobs
+            first = steps[0] if steps else {}
+            alternatives = [(tokenizer.decode([token_id]), float(lp.logprob))
+                            for token_id, lp in first.items()]
+            result.append(sorted(alternatives, key=lambda pair: -pair[1]))
+        return result
 
     def token_counts(self, texts: list[str]) -> list[int]:
         """Tokens in each text under the model's tokenizer, special tokens excluded."""
